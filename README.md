@@ -17,13 +17,15 @@ A quiet focus timer in a single HTML file.
 
 Twelve petals make an hour, five minutes each. Pick a length and that many petals light up, each closing as its five minutes pass.
 
-Every time you come back to the dial, it picks one of three looks at random: **Line** (each petal one drawn stroke that unwinds), **Lantern** (glowing flame petals) or **Tone** (soft petals on a field of moss, clay, dusk or plum).
+Every time you come back to the dial, it picks one of five looks at random: **Line** (each petal one drawn stroke that unwinds), **Lantern** (glowing flame petals), **Tone** (soft petals on a field of moss, clay, dusk or plum), **Seedhead** or **Dandelion**.
+
+Seedhead and Dandelion count up instead of down, and your goal isn't the end. A flower head of embers, or a dandelion's seed clock on a field of moss, clay, dusk or plum, fills from its heart toward a dotted ring that marks your goal; a longer session draws a wider ring. Past the goal the clock brightens, the tab shows a ✓, and the flower keeps going: new florets keep coming from the heart while the oldest lift off the rim, as sparks or as seeds on the breeze. It runs until you pause and **finish**, and the time past the goal is kept. If you leave one running, it pauses itself an hour past the goal.
 
 ## Controls
 
 - Click a number to start.
 - Click anywhere, or press Space, to pause and resume.
-- Press Esc while paused to cancel.
+- Press Esc while paused to cancel, or, past the goal in Seedhead or Dandelion, to finish.
 
 ## History
 

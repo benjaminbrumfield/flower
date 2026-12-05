@@ -3,9 +3,12 @@
   flower: a quiet focus timer in one file. Open it straight from disk; no server.
   Sessions are kept in this browser's local storage ("flower.sessions") and can be
   downloaded as a CSV with the "export" link above the 8-hour strip.
-  Each time the dial comes back it wears one of three looks, picked at random:
-  Line, Lantern or Tone (Tone in one of four colours). Their fonts come from
-  Google Fonts; offline, each look falls back to a system font.
+  Each time the dial comes back it wears one of five looks, picked at random:
+  Line, Lantern or Tone (Tone in one of four colours), whose petals close as
+  the time runs out, or Seedhead or Dandelion (Dandelion in Tone's colours),
+  which count up, grow toward the goal and keep going past it until you
+  finish. Their fonts come from Google Fonts; offline, each look falls back to
+  a system font.
 -->
 <html lang="en">
 <head>
@@ -190,6 +193,16 @@ body[data-look="line"] #heart {
 body[data-look="lantern"] #heart { fill: #FFF4E2; }
 body[data-look="tone"] #heart    { fill: var(--lit); }
 
+/* Seedhead and Dandelion draw their own picture in place of the petals.
+   They wear Lantern's and Tone's type and colours. */
+#growth {
+  pointer-events: none;
+  transition: opacity 1.4s var(--ease);
+}
+body[data-form] #bloom,
+body:not([data-form]) #growth { display: none; }
+body[data-phase="paused"] #growth { opacity: .45; }
+
 /* ---- presets: the numbers around the flower ---- */
 
 .preset { cursor: pointer; outline: none; transition: opacity .7s var(--ease); }
@@ -246,6 +259,7 @@ body:not([data-phase="idle"]) .preset { opacity: 0; pointer-events: none; }
   transition: opacity 1.4s var(--ease), color 1s var(--ease);
 }
 body[data-phase="running"] #time { color: var(--time-run, var(--muted)); }
+body[data-phase="running"][data-past] #time { color: var(--ink); }   /* counting up, past the goal */
 body:is([data-phase="running"], [data-phase="paused"], [data-phase="done"]) #time { opacity: 1; }
 
 body[data-look="line"] #readout { height: 64px; margin-top: -22px; }
@@ -464,6 +478,7 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
         <g id="petals"></g>
         <circle id="heart"/>
       </g>
+      <g id="growth"></g>
       <g id="presets"></g>
     </svg>
     <div id="readout">
@@ -480,7 +495,7 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
     </section>
     <section id="pause">
       <button id="cancel" type="button">cancel</button>
-      <p>paused · click anywhere to resume</p>
+      <p id="pause-note">paused · click anywhere to resume</p>
     </section>
     <section id="done">
       <p id="finished"></p>
@@ -503,6 +518,7 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
   const PETALS = 12;           // 5, 10 … 60
   const COUNTDOWN = 3;         // seconds of 3 · 2 · 1 before a session begins
   const MIN_LOGGED = MINUTE;   // cancelled sessions shorter than this aren't kept
+  const OVERRUN = 60 * MINUTE; // a session counting up pauses itself this long past its goal
   const DONE_GRACE = 600;      // ms after finishing when clicks are ignored, so one meant to pause doesn't skip the finished view
   const STORE = 'flower.sessions';
 
@@ -520,6 +536,9 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
   const finishedEl = $('#finished');
   const heartEl = $('#heart');
   const petalsEl = $('#petals');
+  const growthEl = $('#growth');
+  const stopEl = $('#cancel');
+  const pauseNote = $('#pause-note');
   const finishFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const faviconEl = $('#favicon');
   const themeColorEl = $('meta[name="theme-color"]');
@@ -576,10 +595,12 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
 
   /* ---------- looks ---------- */
 
-  // Each time the dial comes back, one of these is picked at random, a third
-  // each; Tone then picks one of its four colours, a quarter each. Colours and
-  // type live in the CSS under body[data-look] and body[data-palette].
-  // petal(f) gives a lit petal's [scale, opacity] when f of its 5 minutes remain.
+  // Each time the dial comes back, one of these is picked at random, a fifth
+  // each; Tone and Dandelion then pick one of four colours, a quarter each. Colours and
+  // type live in the CSS under body[data-look] and body[data-palette]; skin
+  // names the look whose type and colours a growing look borrows.
+  // petal(f) gives a lit petal's [scale, opacity] when f of its 5 minutes remain;
+  // grow(g, token) builds a growing look into g (see "the growing looks" below).
   const LOOKS = {
     line: {
       d: 'M0,-14 C14,-28 24,-102 0,-118 C-24,-102 -14,-28 0,-14 Z',
@@ -600,11 +621,14 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
       petal: (f) => [0.34 + 0.66 * f, (0.5 + 0.5 * f) * Math.min(1, f * 14)],
       palettes: ['moss', 'clay', 'dusk', 'plum'],
     },
+    seedhead: { skin: 'lantern', grow: seedhead },
+    dandelion: { skin: 'tone', palettes: ['moss', 'clay', 'dusk', 'plum'], grow: dandelion },
   };
   const pickOne = (list) => list[Math.floor(Math.random() * list.length)];
 
   let look, iconColors, idleIcon;   // set by newLook() at startup
   let dashLen = 0;             // Line: length of one petal's outline
+  let draw = null;             // a growing look's frame-drawing function
 
   function newLook(fade) {
     const name = pickOne(Object.keys(LOOKS));
@@ -615,20 +639,29 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
 
   function applyLook(name, palette) {
     look = LOOKS[name];
-    body.dataset.look = name;
+    body.dataset.look = look.skin || name;
     if (palette) body.dataset.palette = palette;
     else delete body.dataset.palette;
 
-    for (const p of [...ghostPetals, ...litPetals, ...haloPetals]) p.setAttribute('d', look.d);
-    heartEl.setAttribute('r', look.heart);
+    const css = getComputedStyle(body);
+    const token = (v) => css.getPropertyValue(v).trim();
+
+    growthEl.replaceChildren();
+    draw = look.grow ? look.grow(growthEl, token) : null;
+    drawnAt = awayMix = 0;
+    if (draw) body.dataset.form = name;
+    else delete body.dataset.form;
+
     presetLabels.forEach((el, i) => { el.textContent = (look.label || String)((i + 1) * STEP); });
+    if (!draw) {
+      for (const p of [...ghostPetals, ...litPetals, ...haloPetals]) p.setAttribute('d', look.d);
+      heartEl.setAttribute('r', look.heart);
+    }
     if (look.unwinds) {
       dashLen = litPetals[0].getTotalLength();
       petalsEl.style.setProperty('--dash', (dashLen + 4).toFixed(2));
     }
 
-    const css = getComputedStyle(body);
-    const token = (v) => css.getPropertyValue(v).trim();
     iconColors = [token('--icon-a'), token('--icon-b')];
     idleIcon = flowerIcon(...iconColors);
     iconKey = '';
@@ -637,6 +670,296 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
     painted.fill(-1);
     updateTab(Date.now());
     requestRender();
+  }
+
+  /* ---------- the growing looks: Seedhead and Dandelion ----------
+   * Where the petals close as the time runs out, these count up, fill toward the
+   * goal and keep going past it until you finish. Both grow the
+   * way a sunflower's head does: each new floret or seed is born at the heart,
+   * turned the golden angle from the one before, and pushed outward by those
+   * that follow, so once N have been born, item i sits C·√(N − i) from the
+   * heart. A dotted ring marks how far the head reaches at the goal, wider for a
+   * longer session, and falls away once it's reached. After that the oldest
+   * leave the rim: as sparks from Seedhead, as seeds on the breeze from
+   * Dandelion, while new ones keep coming, so the head stays full.
+   *
+   * grow(g, token) builds a look into the <g>, reading the page's colours with
+   * token('--ink') and the like, and returns draw({ m, goal, t, dt, away, still })
+   * for one frame: m is minutes grown, goal the chosen minutes (0 while none
+   * is), t and dt seconds, away 0…1 how far into a pause, still true if motion
+   * should be reduced. draw returns true while the ring is still settling. */
+
+  const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+  const lerp = (a, b, u) => a + (b - a) * u;
+  const smooth = (a, b, x) => { const u = clamp((x - a) / (b - a)); return u * u * (3 - 2 * u); };
+  const hash = (n) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+  const noise = (x) => { const i = Math.floor(x), u = x - i; return lerp(hash(i), hash(i + 1), u * u * (3 - 2 * u)); };
+  const n1 = (v) => v.toFixed(1), n2 = (v) => v.toFixed(2);
+  const GOLDEN = Math.PI * (3 - Math.sqrt(5));
+  const DEG = 180 / Math.PI;
+  const add = (parent, tag, attrs = {}) => parent.appendChild(svg(tag, attrs));
+
+  // sets an element's attributes, skipping any write that wouldn't change it
+  function writer(el) {
+    const was = {};
+    return (name, value) => {
+      if (was[name] !== value) el.setAttribute(name, (was[name] = value));
+    };
+  }
+
+  function radial(defs, id, stops) {
+    const g = add(defs, 'radialGradient', { id });
+    for (const [offset, color, alpha] of stops) add(g, 'stop', { offset, 'stop-color': color, 'stop-opacity': alpha });
+  }
+
+  // a colour ramp from [[0, '#rrggbb'], …, [1, '#rrggbb']] to a function of 0…1
+  function ramp(stops, n = 64) {
+    const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+    const out = [];
+    for (let k = 0; k < n; k++) {
+      const x = k / (n - 1);
+      let j = 0;
+      while (j < stops.length - 2 && x > stops[j + 1][0]) j++;
+      const [x0, c0] = stops[j], [x1, c1] = stops[j + 1];
+      const u = clamp((x - x0) / (x1 - x0)), a = rgb(c0), b = rgb(c1);
+      out.push(`rgb(${a.map((v, i) => Math.round(lerp(v, b[i], u))).join(' ')})`);
+    }
+    return (x) => out[Math.round(clamp(x) * (n - 1))];
+  }
+
+  // Items come from a fixed pool: slot k holds the newest item whose index is
+  // k modulo the pool's size.
+  const slotItem = (k, newest, size) => newest - ((((newest - k) % size) + size) % size);
+
+  // the head's radius at the goal: from about half the largest, for 5 minutes, to all of it for 60
+  const headRadius = (goal, max) => (goal > 0 ? max * (goal / 60) ** 0.3 : 0);
+
+  // the dotted ring: eases to the goal's size, and away when no goal is chosen
+  function goalRing(el) {
+    const put = writer(el);
+    let r = 0, on = 0;
+    return (R, target, dt) => {
+      const k = 1 - Math.exp(-dt / 0.25);
+      if (R > 0) r = r ? r + (R - r) * k : R * 0.8;
+      on += (target - on) * k;
+      put('r', n1(r));
+      put('opacity', n2(on));
+      return (R > 0 && Math.abs(R - r) > 0.1) || Math.abs(target - on) > 0.004;
+    };
+  }
+
+  // sparks that rise and fade, recycled
+  function sparkPool(parent, size, fill) {
+    const pool = Array.from({ length: size }, () => ({ el: add(parent, 'circle', { r: 1, fill, opacity: 0 }), age: 1, life: 0, shown: false }));
+    let next = 0;
+    return {
+      spawn(x, y, vx, vy, life, r) {
+        const s = pool[next];
+        next = (next + 1) % size;
+        Object.assign(s, { x, y, vx, vy, life, age: 0, ph: Math.random() * 6.28 });
+        s.el.setAttribute('r', n2(r));
+      },
+      step(dt) {
+        for (const s of pool) {
+          if (s.age >= s.life) {
+            if (s.shown) { s.el.setAttribute('opacity', 0); s.shown = false; }
+            continue;
+          }
+          s.shown = true;
+          s.age += dt;
+          s.vx *= 1 - 0.5 * dt;
+          s.vy *= 1 - 0.5 * dt;
+          s.x += (s.vx + 8 * Math.sin(s.age * 3 + s.ph)) * dt;
+          s.y += s.vy * dt;
+          s.el.setAttribute('cx', n1(s.x));
+          s.el.setAttribute('cy', n1(s.y));
+          s.el.setAttribute('opacity', n2((1 - clamp(s.age / s.life)) ** 1.3 * (0.55 + 0.45 * noise(s.age * 8 + s.ph * 10))));
+        }
+      },
+    };
+  }
+
+  // Seedhead: a sunflower head of embers. Florets are born white-hot at the
+  // heart and cool to red as they travel outward; past the goal they reach the
+  // rim and lift off as sparks.
+  function seedhead(g) {
+    const C = 100 / 12;                 // floret spacing: radius C·√depth
+    const MAX = 112;                    // the head's radius at the goal of an hour
+    const BURN = 50;                    // how far past that florets travel before they're gone
+    const SIZE = Math.ceil(((MAX + BURN) / C) ** 2) + 1;
+    const heat = ramp([[0, '#3E120B'], [0.22, '#8E2612'], [0.45, '#D9501C'], [0.65, '#FF9038'], [0.82, '#FFC673'], [1, '#FFF4DC']]);
+
+    const defs = add(g, 'defs');
+    radial(defs, 'sh-glow', [[0, '#FF9A4D', 0.42], [0.5, '#FF7A2E', 0.12], [1, '#FF7A2E', 0]]);
+    radial(defs, 'sh-core', [[0, '#FFF6E2', 0.9], [0.5, '#FFD08A', 0.35], [1, '#FFB869', 0]]);
+    const glow = writer(add(g, 'circle', { fill: 'url(#sh-glow)' }));
+    const ring = goalRing(add(g, 'circle', {
+      fill: 'none', stroke: '#FFB869', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'stroke-dasharray': '0 7', opacity: 0,
+    }));
+    const florG = add(g, 'g');
+    const florets = Array.from({ length: SIZE }, () => ({ put: writer(add(florG, 'circle', { opacity: 0 })), on: false }));
+    const core = writer(add(g, 'circle', { fill: 'url(#sh-core)' }));
+    const sparks = sparkPool(add(g, 'g'), 40, '#FFC27A');
+
+    return ({ m, goal, t, dt, away, still }) => {
+      const R = headRadius(goal, MAX), G = (R / C) ** 2, EDGE = R + BURN;
+      const N = goal ? (G * m) / goal : 0, newest = Math.floor(N);
+      const grown = goal ? Math.min(1, m / goal) : 0, flow = goal ? smooth(goal, goal + 2, m) : 0;
+
+      for (let k = 0; k < SIZE; k++) {
+        const f = florets[k], i = slotItem(k, newest, SIZE), n = N - i, r = C * Math.sqrt(Math.max(0, n));
+        if (i < 0 || N <= 0 || r > EDGE) {
+          if (f.on) { f.put('opacity', '0'); f.on = false; }
+          continue;
+        }
+        f.on = true;
+        const a = i * GOLDEN;
+        const fade = 1 - smooth(R + 14, EDGE, r);
+        const size = 5.6 * (0.3 + 0.7 * smooth(0, 4, n)) * (0.85 + 0.3 * Math.min(r / R, 1.2)) * (0.45 + 0.55 * fade);
+        const flick = still ? 0.85 : 0.75 + 0.25 * noise(t * 1.6 + i * 0.61);
+        f.put('cx', n1(r * Math.cos(a)));
+        f.put('cy', n1(r * Math.sin(a)));
+        f.put('r', n2(size));
+        f.put('fill', heat((1 - r / (R * 1.3)) * lerp(1, 0.6, away) * (0.9 + 0.1 * flick)));
+        f.put('opacity', n2(fade * flick * lerp(1, 0.7, away)));
+      }
+
+      const head = C * Math.sqrt(Math.min(N, G * 1.6));
+      const settling = ring(R && R + 7, goal ? 0.55 * (1 - flow) : 0, dt);
+      core('r', n1(10 + 14 * smooth(0, 10, N)));
+      core('opacity', n2((0.7 + 0.3 * (still ? 0.5 : noise(t * 2.2))) * lerp(1, 0.5, away)));
+      glow('r', n1(60 + head * 1.3));
+      glow('opacity', n2((0.3 + 0.7 * grown) * lerp(1, 0.5, away) * (still ? 1 : 0.76 + 0.24 * noise(t * 2.4 + 127))));
+
+      // sparks lift off the rim, a few at first and a steady stream once past the goal
+      const rate = still || !goal || away > 0.01 ? 0 : m < goal ? 0.6 * grown : 2 + 5 * flow;
+      if (Math.random() < rate * dt) {
+        const a = Math.random() * Math.PI * 2, rr = Math.min(head, R + 26) + 4, sp = 18 + 22 * Math.random();
+        sparks.spawn(rr * Math.cos(a), rr * Math.sin(a), Math.cos(a) * sp, Math.sin(a) * sp - 18, 1.4 + 1.2 * Math.random(), 0.7 + 0.8 * Math.random());
+      }
+      sparks.step(dt * (1 - away));
+      return settling;
+    };
+  }
+
+  // seeds carried off on the breeze, turning upright as they float, recycled;
+  // make(parent) builds one
+  function driftPool(parent, size, make) {
+    const pool = Array.from({ length: size }, () => ({ el: make(parent), age: 1, life: 0, shown: false }));
+    return {
+      spawn(x, y, o) {
+        const p = pool.find((q) => q.age >= q.life);
+        if (p) Object.assign(p, { x, y, age: 0, ph: Math.random() * 6.28, ...o });
+      },
+      step(dt, calm) {   // calm 0…1 slows them to a stop, for a pause
+        const go = dt * (1 - calm);
+        for (const p of pool) {
+          if (p.age >= p.life) {
+            if (p.shown) { p.el.setAttribute('opacity', 0); p.shown = false; }
+            continue;
+          }
+          p.shown = true;
+          p.age += go;
+          p.x += (p.vx + 8 * Math.sin(p.age * 1.1 + p.ph)) * go;
+          p.y += (p.vy + 5 * Math.sin(p.age * 1.7 + p.ph)) * go;
+          p.rot -= p.rot * (1 - Math.exp(-go * 0.4));
+          const far = 1 - smooth(200, 270, Math.hypot(p.x, p.y));
+          p.el.setAttribute('transform', `translate(${n1(p.x)} ${n1(p.y)}) rotate(${n1(p.rot + 10 * Math.sin(p.age * 1.3 + p.ph))}) scale(${p.size})`);
+          p.el.setAttribute('opacity', n2(smooth(0, 0.4, p.age) * (1 - smooth(p.life - 1.5, p.life, p.age)) * far * 0.85));
+        }
+      },
+    };
+  }
+
+  // Dandelion: a seed clock on a stem. Past the goal the seeds at the rim let
+  // go and float off on the breeze while new ones keep coming, so it never
+  // blows bare.
+  function dandelion(g, token) {
+    const C = 8.4;                      // seed spacing: radius C·√depth
+    const MAX = 100;                    // the clock's radius at the goal of an hour
+    const CY = -24;                     // its centre
+    const SIZE = Math.ceil((MAX / C) ** 2) + 4;
+    const SEED = token('--ink'), HUSK = '#C9BC9E';
+    const STEM = ramp([[0, token('--bg')], [1, token('--lit')]])(0.7);   // most of the way from the ground to the pale tone
+
+    const defs = add(g, 'defs');
+    const tuft = add(defs, 'g', { id: 'dl-tuft', stroke: SEED, 'stroke-width': 0.45, 'stroke-opacity': 0.8, 'stroke-linecap': 'round' });
+    for (let k = 0; k < 14; k++) {
+      const a = (k / 14) * Math.PI * 2, L = 6 + 1.6 * hash(k);
+      add(tuft, 'line', { x1: 0, y1: 0, x2: n2(Math.cos(a) * L), y2: n2(Math.sin(a) * L) });
+    }
+    add(tuft, 'circle', { r: 0.9, fill: SEED, stroke: 'none' });
+    // the stem fades out toward the bottom, just above the 30
+    const fade = add(defs, 'linearGradient', { id: 'dl-stem', gradientUnits: 'userSpaceOnUse', x1: 0, y1: 134, x2: 0, y2: 70 });
+    add(fade, 'stop', { offset: 0, 'stop-color': STEM, 'stop-opacity': 0 });
+    add(fade, 'stop', { offset: 1, 'stop-color': STEM });
+
+    const ring = goalRing(add(g, 'circle', {
+      cy: CY, fill: 'none', stroke: SEED, 'stroke-width': 1.4, 'stroke-linecap': 'round', 'stroke-dasharray': '0 7', opacity: 0,
+    }));
+    const plantEl = add(g, 'g');
+    const plant = writer(plantEl);
+    add(plantEl, 'path', { d: `M0,178 C-6,120 8,40 0,${CY}`, fill: 'none', stroke: 'url(#dl-stem)', 'stroke-width': 2.2, 'stroke-linecap': 'round' });
+    const globe = add(plantEl, 'g', { transform: `translate(0 ${CY})` });
+    const seeds = Array.from({ length: SIZE }, () => {
+      const s = add(globe, 'g', { opacity: 0 });
+      return {
+        on: false,
+        put: writer(s),
+        stalk: writer(add(s, 'line', { stroke: SEED, 'stroke-width': 0.5, 'stroke-opacity': 0.45 })),
+        tuft: writer(add(s, 'use', { href: '#dl-tuft' })),
+      };
+    });
+    add(globe, 'circle', { r: 5, fill: HUSK });
+    const drift = driftPool(add(g, 'g'), 70, (parent) => {
+      const s = add(parent, 'g', { opacity: 0 });
+      add(s, 'line', { x1: 0, y1: 0, x2: 0, y2: 9, stroke: SEED, 'stroke-width': 0.5, 'stroke-opacity': 0.6 });
+      add(s, 'use', { href: '#dl-tuft' });
+      add(s, 'ellipse', { cx: 0, cy: 10, rx: 0.9, ry: 1.8, fill: HUSK });
+      return s;
+    });
+    let released = null;   // the newest seed to have let go
+
+    return ({ m, goal, t, dt, away, still }) => {
+      const R = headRadius(goal, MAX), G = (R / C) ** 2;
+      const N = goal ? (G * m) / goal : 0, newest = Math.floor(N);
+      const flow = goal ? smooth(goal, goal + 2, m) : 0;
+
+      // seeds just past the rim let go, oldest first; after a jump only the last few float off
+      const due = Math.floor(N - G - 2);
+      if (released === null || due < released) released = due;
+      while (released < due) {
+        released++;
+        if (released < 0 || due - released >= 4 || still) continue;
+        const a = released * GOLDEN, r = C * Math.sqrt(G + 2);
+        drift.spawn(r * Math.cos(a), CY + r * Math.sin(a), {
+          vx: 9 + 12 * Math.random() + Math.cos(a) * 8, vy: -3 - 7 * Math.random() + Math.sin(a) * 6,
+          rot: ((a * DEG + 90 + 540) % 360) - 180, size: 0.95, life: 10 + 4 * Math.random(),
+        });
+      }
+
+      for (let k = 0; k < SIZE; k++) {
+        const s = seeds[k], i = slotItem(k, newest, SIZE), n = N - i;
+        if (i < 0 || N <= 0 || i <= released) {
+          if (s.on) { s.put('opacity', '0'); s.on = false; }
+          continue;
+        }
+        s.on = true;
+        const a = i * GOLDEN, r = C * Math.sqrt(Math.max(0, n)), c = Math.cos(a), sn = Math.sin(a);
+        const born = smooth(0, 2.5, n);
+        s.stalk('x1', n1(c * 3));
+        s.stalk('y1', n1(sn * 3));
+        s.stalk('x2', n1(c * r * 0.95));
+        s.stalk('y2', n1(sn * r * 0.95));
+        s.tuft('transform', `translate(${n1(c * r)} ${n1(sn * r)}) rotate(${Math.round(a * DEG) % 360}) scale(${n2(0.4 + 0.6 * born)})`);
+        s.put('opacity', n2(born * lerp(1, 0.75, away)));
+      }
+
+      const sway = still ? 0 : (0.6 * Math.sin(t * 0.5) + 0.3 * Math.sin(t * 0.9 + 1)) * (1 - away);
+      plant('transform', `rotate(${n2(sway)} 0 178)`);
+      drift.step(dt, away);
+      return ring(R && R + 9, goal ? 0.5 * (1 - flow) : 0, dt);
+    };
   }
 
   /* ---------- state ---------- */
@@ -654,10 +977,16 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
   };
 
   const durationMs = () => S.minutes * MINUTE;
+  // Seedhead and Dandelion count up and carry on past the goal until you
+  // finish; the petal looks count down and end at it.
+  const countsUp = () => !!look.grow;
+  const limitMs = () => durationMs() + (countsUp() ? OVERRUN : 0);
   const focusedMs = (now) =>
-    Math.min(durationMs(), Math.max(0, (S.phase === 'paused' ? S.pauseAt : now) - S.startAt - S.pausedMs));
+    Math.min(limitMs(), Math.max(0, (S.phase === 'paused' ? S.pauseAt : now) - S.startAt - S.pausedMs));
   const remainingMs = (now) => durationMs() - focusedMs(now);
   const active = () => S.phase === 'running' || S.phase === 'paused';
+  // past the goal in a look that counts up
+  const pastGoal = (now) => countsUp() && active() && focusedMs(now) >= durationMs();
 
   function setPhase(phase) {
     const back = phase === 'idle' && S.phase !== 'idle';
@@ -705,7 +1034,7 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
     S.countdownAt = Date.now();
     S.beat = 0;
     S.hover = 0;
-    timeEl.textContent = clock(durationMs());
+    timeEl.textContent = clock(countsUp() ? 0 : durationMs());
     markChoice(minutes);
     document.activeElement?.blur?.();
     setPhase('countdown');
@@ -725,8 +1054,10 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
     setPhase('idle');
   }
 
-  function pause(now) {
+  function pause(now, note = 'paused') {
     S.pauseAt = now;
+    pauseNote.textContent = `${note} · click anywhere to resume`;
+    stopEl.textContent = pastGoal(now) ? 'finish' : 'cancel';
     setPhase('paused');
   }
 
@@ -735,10 +1066,21 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
     setPhase('running');
   }
 
-  function cancel(now) {
-    const focused = focusedMs(now);
-    if (focused >= MIN_LOGGED) save(record(now, focused, 'cancelled'));
+  // Ending from the pause view: before the goal the session is cancelled
+  // (and kept if it ran a minute or more); past it, in a look that counts up,
+  // it's finished.
+  function stop(now) {
+    const rec = closing(now);
+    if (rec) save(rec);
     setPhase('idle');
+  }
+
+  // how a session ended early or by hand is kept, if at all; one that's
+  // paused ended when it was paused
+  function closing(now) {
+    const focused = focusedMs(now), finished = pastGoal(now);
+    if (!finished && focused < MIN_LOGGED) return null;
+    return record(S.phase === 'paused' ? S.pauseAt : now, focused, finished ? 'completed' : 'cancelled');
   }
 
   // The finished view stays up, showing 0:00 and when time ran out, until
@@ -781,9 +1123,15 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
         countEl.classList.add('beat');
       }
     }
-    if (S.phase === 'running' && remainingMs(now) <= 0) complete();
+    if (S.phase === 'running' && !countsUp() && remainingMs(now) <= 0) complete();
+    // a session counting up and left running pauses itself OVERRUN past its goal,
+    // at the moment it got there, so the screen can sleep
+    if (S.phase === 'running' && countsUp() && focusedMs(now) >= limitMs()) {
+      pause(S.startAt + S.pausedMs + limitMs(), 'paused an hour past your goal');
+    }
 
-    if (active()) setText(timeEl, clock(remainingMs(now)));
+    if (active()) setText(timeEl, countsUp() ? clock(focusedMs(now), true) : clock(remainingMs(now)));
+    body.toggleAttribute('data-past', pastGoal(now));
     if (S.phase === 'idle' && now - historyAt > MINUTE) renderHistory();
     updateTab(now);
   }
@@ -829,18 +1177,48 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
     raf = 0;
     const now = Date.now();
     update(now);
-    const target = targetPetals(now);
-    const dt = lastFrame ? Math.min(100, t - lastFrame) : 16;
-    shown += (target - shown) * (1 - Math.exp(-dt / 160));
-    if (Math.abs(target - shown) < 0.002) shown = target;
-    paint(shown);
-    if (shown !== target || S.phase === 'countdown') {
+    let more = S.phase === 'countdown';
+    if (draw) {
+      more = grow(now, t) || more;
+    } else {
+      const target = targetPetals(now);
+      const dt = lastFrame ? Math.min(100, t - lastFrame) : 16;
+      shown += (target - shown) * (1 - Math.exp(-dt / 160));
+      if (Math.abs(target - shown) < 0.002) shown = target;
+      paint(shown);
+      more ||= shown !== target;
+    }
+    if (more) {
       lastFrame = t;
       requestRender();
     } else {
       lastFrame = 0;
     }
   }
+
+  // The growing looks animate for the whole session, at most 30 frames a
+  // second (one a second if motion is reduced). Paused, they wind down and then hold still; while choosing they
+  // draw only until the goal's ring has settled.
+  const stillMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  let drawnAt = 0, awayMix = 0;
+
+  function grow(now, t) {
+    const still = stillMotion.matches;
+    if (drawnAt && t - drawnAt < (still ? 1000 : 1000 / 30) - 4) return true;
+    const dt = drawnAt ? Math.min(0.1, (t - drawnAt) / 1000) : 1 / 30;
+    drawnAt = t;
+    awayMix += ((S.phase === 'paused' ? 1 : 0) - awayMix) * (1 - Math.exp(-dt / 0.5));
+    const settling = draw({
+      m: grownMinutes(now),
+      goal: S.phase === 'idle' ? S.hover : S.minutes,
+      t: t / 1000, dt, away: awayMix, still,
+    });
+    const live = S.phase !== 'idle' && !(S.phase === 'paused' && awayMix > 0.995);
+    if (!live && !settling) drawnAt = 0;
+    return live || settling;
+  }
+
+  const grownMinutes = (now) => (active() ? focusedMs(now) / MINUTE : 0);
 
   function paint(amount) {
     for (let i = 0; i < PETALS; i++) {
@@ -912,9 +1290,16 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
     if (S.phase === 'countdown') {
       title = `${Math.max(1, S.beat)} · flower`;
     } else if (active()) {
-      const left = remainingMs(now);
-      title = `${clock(left)} · ${S.phase === 'paused' ? 'paused' : 'flower'}`;
-      icon = pieIcon(left / durationMs(), S.phase === 'paused');
+      const paused = S.phase === 'paused';
+      if (countsUp()) {   // the icon fills toward the goal, and the title gains a ✓ past it
+        const grown = focusedMs(now);
+        title = `${pastGoal(now) ? '✓ ' : ''}${clock(grown, true)} · ${paused ? 'paused' : 'flower'}`;
+        icon = pieIcon(Math.min(1, grown / durationMs()), paused);
+      } else {
+        const left = remainingMs(now);
+        title = `${clock(left)} · ${paused ? 'paused' : 'flower'}`;
+        icon = pieIcon(left / durationMs(), paused);
+      }
     } else if (S.phase === 'done') {
       title = '✓ done · flower';
     }
@@ -940,7 +1325,7 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
         pause(now);
         break;
       case 'paused':
-        if (e.target.closest?.('#cancel')) cancel(now);
+        if (e.target.closest?.('#cancel')) stop(now);
         else resume(now);
         break;
       case 'done':
@@ -968,7 +1353,7 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
       case 'paused':
         if (e.target.closest?.('button')) return; // let the cancel button be a button
         if (go) { e.preventDefault(); resume(now); }
-        else if (e.key === 'Escape') cancel(now);
+        else if (e.key === 'Escape') stop(now);
         break;
       case 'done':
         if (go || e.key === 'Escape') { e.preventDefault(); dismiss(now); }
@@ -979,8 +1364,8 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
   // Closing the tab mid-session keeps what was done.
   addEventListener('pagehide', (e) => {
     if (e.persisted || !active()) return;
-    const now = Date.now(), focused = focusedMs(now);
-    if (focused >= MIN_LOGGED) addSession(record(now, focused, 'cancelled'));
+    const rec = closing(Date.now());
+    if (rec) addSession(rec);
   });
 
   document.addEventListener('visibilitychange', () => {
@@ -1073,9 +1458,11 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
       }
       mark.style.left = `${((a - from) / SPAN) * 100}%`;
       mark.style.width = `${((b - a) / SPAN) * 100}%`;
-      const what = s.status === 'completed'
-        ? `${s.planned_min} min`
-        : `${Math.round(s.focused_min)} of ${s.planned_min} min`;
+      const what = s.status !== 'completed'
+        ? `${Math.round(s.focused_min)} of ${s.planned_min} min`
+        : s.focused_min >= s.planned_min + 1     // counted up past the goal
+          ? `${Math.round(s.focused_min)} min, goal ${s.planned_min}`
+          : `${s.planned_min} min`;
       mark.dataset.tip = `${timeFmt.formatRange(new Date(s.start), new Date(s.end))} · ${what}`;
       mark.setAttribute('aria-label', mark.dataset.tip);
       nodes.push(mark);
@@ -1099,8 +1486,9 @@ body[data-look="lantern"] #tip { font-size: 15px; letter-spacing: 0; }
 
   /* ---------- formatting ---------- */
 
-  function clock(ms) {
-    const s = Math.ceil(ms / 1000);
+  // m:ss, rounding up when counting down (so 0:00 means the time is up) and down when counting up
+  function clock(ms, up = false) {
+    const s = up ? Math.floor(ms / 1000) : Math.ceil(ms / 1000);
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
   }
 
